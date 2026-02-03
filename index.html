@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>품번 스캔</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 0; padding: 16px; }
+    .card { border: 1px solid #ddd; border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+    video { width: 100%; border-radius: 12px; background: #000; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; }
+    button, input { font-size: 16px; padding: 10px 12px; border-radius: 12px; border: 1px solid #ccc; }
+    button { background: #fff; cursor: pointer; }
+    button.primary { border-color: #222; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .hint { color: #666; font-size: 13px; line-height: 1.35; }
+    .ok { color: #0a7; }
+    .bad { color: #c33; }
+    .tiny { font-size: 12px; color: #888; }
+  </style>
+</head>
+<body>
+  <h2 style="margin: 6px 0 12px;">품번 스캔</h2>
+
+  <div class="card">
+    <video id="video" playsinline muted></video>
+    <canvas id="canvas" style="display:none;"></canvas>
+
+    <div class="row" style="margin-top: 10px;">
+      <button id="btnStart" class="primary">카메라 시작</button>
+      <button id="btnStop">중지</button>
+      <button id="btnTorch" disabled>플래시</button>
+      <button id="btnRescan" disabled>다시 스캔</button>
+    </div>
+
+    <p class="hint" style="margin: 10px 0 0;">
+      · QR에는 <b>품번만</b> 넣는 걸 추천 (예: <span class="mono">ABC-123</span>)<br/>
+      · 인식되면 자동으로 멈추고 결과가 표시됩니다.
+    </p>
+  </div>
+
+  <div class="card">
+    <div style="margin-bottom: 6px;" class="tiny">스캔 결과</div>
+    <input id="result" class="mono" placeholder="스캔 결과가 여기에 표시됩니다" style="width: 100%;" />
+    <div class="row" style="margin-top: 10px;">
+      <button id="btnCopy" disabled>복사</button>
+      <button id="btnClear">지우기</button>
+    </div>
+    <div id="status" class="hint" style="margin-top: 10px;"></div>
+    <div class="hint" style="margin-top: 8px;">
+      (옵션) 카톡 챗봇으로 돌아가서 이 값을 붙여넣어 전송하세요.
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="tiny">카메라가 안 될 때(대체 입력)</div>
+    <div class="hint" style="margin-top: 6px;">
+      카메라 권한이 막혔거나 기기/브라우저 제한이면, 아래처럼 품번을 직접 입력해도 됩니다.
+    </div>
+    <input id="manual" class="mono" placeholder="품번 직접 입력 (예: ABC-123)" style="width: 100%; margin-top: 10px;" />
+    <div class="row" style="margin-top: 10px;">
+      <button id="btnUseManual">이 값 사용</button>
+    </div>
+  </div>
+
+  <!-- QR 디코더 라이브러리 (jsQR) -->
+  <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+
+  <script>
+    // ===== 설정: 품번 포맷 검증(원하는 규칙으로 바꾸세요) =====
+    // 예: ABC-123 / A12-3 / 12345 등 팀 규칙에 맞게
+    const SKU_REGEX = /^[A-Za-z0-9][A-Za-z0-9\-_.]{1,50}$/;
+
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+
+    const btnStart = document.getElementById("btnStart");
+    const btnStop = document.getElementById("btnStop");
+    const btnRescan = document.getElementById("btnRescan");
+    const btnTorch = document.getElementById("btnTorch");
+
+    const result = document.getElementById("result");
+    const status = document.getElementById("status");
+
+    const btnCopy = document.getElementById("btnCopy");
+    const btnClear = document.getElementById("btnClear");
+
+    const manual = document.getElementById("manual");
+    const btnUseManual = document.getElementById("btnUseManual");
+
+    let stream = null;
+    let rafId = null;
+    let torchOn = false;
+
+    function setStatus(msg, cls) {
+      status.className = "hint " + (cls || "");
+      status.textContent = msg || "";
+    }
+
+    function validateSku(value) {
+      const v = (value || "").trim();
+      if (!v) return { ok: false, msg: "값이 비었습니다." };
+      if (!SKU_REGEX.test(v)) return { ok: false, msg: "품번 형식이 아닙니다. QR 내용이 품번만인지 확인하세요." };
+      return { ok: true, msg: "OK" };
+    }
+
+    async function startCamera() {
+      try {
+        setStatus("카메라 권한 요청 중...", "");
+        stopScanLoop();
+
+        // 후면 카메라 우선
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: "environment" } },
+          audio: false
+        });
+
+        video.srcObject = stream;
+        await video.play();
+
+        btnRescan.disabled = false;
+
+        // Torch 지원 여부 체크
+        const track = stream.getVideoTracks()[0];
+        const caps = track.getCapabilities?.() || {};
+        btnTorch.disabled = !caps.torch;
+
+        setStatus("스캔 중… QR을 화면 중앙에 맞춰주세요.", "");
+        scanLoop();
+      } catch (e) {
+        console.error(e);
+        setStatus("카메라를 시작할 수 없습니다. (HTTPS/권한/브라우저 제한 확인) 아래 ‘대체 입력’을 사용하세요.", "bad");
+      }
+    }
+
+    function stopCamera() {
+      stopScanLoop();
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }
+      video.srcObject = null;
+      btnTorch.disabled = true;
+      torchOn = false;
+      setStatus("중지됨", "");
+    }
+
+    function stopScanLoop() {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+
+    function scanLoop() {
+      if (!video.videoWidth || !video.videoHeight) {
+        rafId = requestAnimationFrame(scanLoop);
+        return;
+      }
+
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const code = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: "attemptBoth" });
+
+      if (code && code.data) {
+        const raw = (code.data || "").trim();
+        const chk = validateSku(raw);
+
+        result.value = raw;
+        btnCopy.disabled = false;
+
+        if (chk.ok) {
+          setStatus("인식 완료: " + raw, "ok");
+        } else {
+          setStatus("인식은 됐지만 검증 실패: " + chk.msg, "bad");
+        }
+
+        // 진동(지원 기기에서만)
+        if (navigator.vibrate) navigator.vibrate(80);
+
+        // 자동으로 멈추기
+        stopScanLoop();
+        return;
+      }
+
+      rafId = requestAnimationFrame(scanLoop);
+    }
+
+    async function toggleTorch() {
+      if (!stream) return;
+      const track = stream.getVideoTracks()[0];
+      try {
+        torchOn = !torchOn;
+        await track.applyConstraints({ advanced: [{ torch: torchOn }] });
+        btnTorch.textContent = torchOn ? "플래시 끄기" : "플래시";
+      } catch (e) {
+        console.error(e);
+        setStatus("이 기기에서는 플래시 제어가 제한될 수 있어요.", "bad");
+      }
+    }
+
+    async function copyResult() {
+      const v = (result.value || "").trim();
+      if (!v) return;
+
+      try {
+        await navigator.clipboard.writeText(v);
+        setStatus("복사됨 ✅ 카톡으로 돌아가 붙여넣기 하세요.", "ok");
+      } catch (e) {
+        // 구형/제한 브라우저 fallback
+        result.select();
+        document.execCommand("copy");
+        setStatus("복사됨(호환 모드) ✅", "ok");
+      }
+    }
+
+    function clearResult() {
+      result.value = "";
+      btnCopy.disabled = true;
+      setStatus("", "");
+    }
+
+    // ===== 이벤트 =====
+    btnStart.addEventListener("click", startCamera);
+    btnStop.addEventListener("click", stopCamera);
+    btnRescan.addEventListener("click", () => {
+      if (!stream) return startCamera();
+      setStatus("다시 스캔 중…", "");
+      stopScanLoop();
+      scanLoop();
+    });
+    btnTorch.addEventListener("click", toggleTorch);
+    btnCopy.addEventListener("click", copyResult);
+    btnClear.addEventListener("click", clearResult);
+
+    btnUseManual.addEventListener("click", () => {
+      const v = (manual.value || "").trim();
+      const chk = validateSku(v);
+      result.value = v;
+      btnCopy.disabled = !v;
+      setStatus(chk.ok ? "수동 입력 OK" : ("수동 입력 검증 실패: " + chk.msg), chk.ok ? "ok" : "bad");
+    });
+
+    // 페이지 떠날 때 카메라 정리
+    window.addEventListener("pagehide", stopCamera);
+  </script>
+</body>
+</html>
